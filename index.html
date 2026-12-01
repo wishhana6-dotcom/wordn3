@@ -81,6 +81,16 @@ button,input,select,textarea{font-family:inherit;font-size:16px;color:inherit}
 }
 .wrap>.bal{margin-top:2px}
 .bal .t{font-size:11.5px;font-weight:700;opacity:.85;letter-spacing:-.1px}
+/* 제목 + 이번 달 구독 차감 토글 버튼 */
+.bal .bhead{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.bal .bhead .t{flex:1 1 auto;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.bal .btg{flex:0 0 auto;display:inline-flex;align-items:center;gap:5px;border:1px solid var(--accent-line);
+  border-radius:999px;padding:5px 9px 5px 8px;font-size:10.5px;font-weight:800;letter-spacing:-.2px;line-height:1;
+  background:rgba(255,255,255,.16);color:inherit;opacity:.92;-webkit-tap-highlight-color:transparent}
+.bal .btg i{display:block;width:9px;height:9px;border-radius:50%;background:transparent;box-shadow:inset 0 0 0 1.5px currentColor;opacity:.85}
+.bal .btg.on{background:#fff;color:var(--accent-on-white);opacity:1;border-color:transparent}
+.bal .btg.on i{background:currentColor;box-shadow:none;opacity:1}
+.bal .btg:active{transform:scale(.96)}
 .bal .v{font-size:27px;font-weight:800;letter-spacing:-1px;margin:2px 0 10px;line-height:1.15}
 .bal .v small{font-size:15px;font-weight:700;margin-left:2px;opacity:.9}
 .bal .bsub{font-size:10.5px;font-weight:700;opacity:.8;letter-spacing:-.1px;margin:-6px 0 9px}
@@ -614,6 +624,60 @@ var CORE = (function () {
     return total;
   }
 
+  /* ---- 그 달에 월급(급여)이 들어왔는지 ----
+     카테고리 이름이나 메모·제목·항목명에 '월급'·'급여'가 있는 수입만 월급으로 본다.
+     캐시백·정산금 같은 소액 수입만 있으면 월급 전으로 본다. */
+  function hasSalaryWord(s) {
+    var t = String(s == null ? '' : s);
+    return t.indexOf('월급') >= 0 || t.indexOf('급여') >= 0;
+  }
+  function incomeCatName(db, catId) {
+    var cats = (db && db.categories && db.categories.income) || [];
+    for (var i = 0; i < cats.length; i++) {
+      if (cats[i] && cats[i].id === catId) return cats[i].name || '';
+    }
+    return '';
+  }
+  function hasSalaryInMonth(db, ym) {
+    if (!db || !isYm(ym)) return false;
+    var hit = false;
+    (db.transactions || []).forEach(function (tx) {
+      if (hit || !tx) return;
+      if ((tx.type || 'expense') !== 'income') return;
+      if (ymOf(tx.date) !== ym && txAmountInMonth(tx, ym) <= 0) return;   /* 그 달에 반영된 수입만 */
+      if (hasSalaryWord(tx.memo) || hasSalaryWord(tx.title) || hasSalaryWord(tx.name) ||
+        hasSalaryWord(incomeCatName(db, tx.catId))) hit = true;
+    });
+    if (hit) return true;
+    (db.subscriptions || []).forEach(function (sub) {
+      if (hit || !sub) return;
+      if ((sub.type || 'expense') !== 'income') return;
+      if (!subActiveIn(sub, ym)) return;
+      if (hasSalaryWord(sub.name) || hasSalaryWord(sub.memo) || hasSalaryWord(incomeCatName(db, sub.catId))) hit = true;
+    });
+    return hit;
+  }
+
+  /* ---- 그 달에 '다음 달 구독'을 미리 뺄지 ----
+     설정에서 전체를 끄면(db.settings.subReserve === false) 무조건 안 뺀다.
+     전체가 켜져 있으면 그 달의 수동 선택(subReserveByMonth)이 우선이고,
+     선택한 적이 없으면 월급이 들어온 달인지로 자동 판단한다. */
+  function subReserveState(db, ym) {
+    var st = (db && db.settings) || {};
+    var globalOn = st.subReserve !== false;
+    var map = st.subReserveByMonth;
+    var hasOverride = !!(map && typeof map === 'object' &&
+      Object.prototype.hasOwnProperty.call(map, ym) && typeof map[ym] === 'boolean');
+    var override = hasOverride ? map[ym] : null;
+    var hasSalary = hasSalaryInMonth(db, ym);
+    var on;
+    if (!globalOn) on = false;
+    else if (hasOverride) on = override;
+    else on = hasSalary;
+    return { on: on, auto: !hasOverride, override: override, hasSalary: hasSalary,
+      globalOn: globalOn, nextYm: ymAdd(ym, 1) };
+  }
+
   /* ---- 한 달(1일~말일) 항목 전개 ---- */
   function entriesForMonth(db, ym) {
     var p = ymParts(ym);
@@ -745,7 +809,9 @@ var CORE = (function () {
     /* 화면 표시용 — 다음 달 정기 구독(통장 출금분)을 미리 뺀 '사용 가능 잔액'.
        이월 계산(carryInFor)·통장 잔액(balance)은 건드리지 않는다(이중 차감 방지). */
     s.nextSubReserve = subReserveNext(db, ym);
-    s.subReserveOn = ((db && db.settings) || {}).subReserve !== false;
+    /* 다음 달 구독을 뺄지 — 월급 입력 여부로 자동, 그 달 버튼으로 직접 정한 값이 있으면 그것 */
+    s.subReserve = subReserveState(db, ym);
+    s.subReserveOn = s.subReserve.on;
     s.usableBalance = s.balance - s.nextSubReserve;
     return s;
   }
@@ -1007,10 +1073,14 @@ var CORE = (function () {
     var accL = mixHex(c.accent, '#FFFFFF', 0.14);
     var accD = mixHex(c.accent, '#000000', 0.18);
     var onAcc = onHex(accD);          /* 잔액 카드 그라데이션(진한 쪽) 위 글자색 */
+    /* 흰 배경(잔액 카드 안 흰 버튼) 위에 올릴 메인 색 — 아주 밝은 파스텔이어도 4.5:1 이상 */
+    var onWhite = accD, wguard = 0;
+    while (contrastHex(onWhite, '#FFFFFF') < 4.5 && wguard++ < 24) onWhite = mixHex(onWhite, '#000000', 0.12);
     var v = {
       '--accent': c.accent, '--accent-l': accL, '--accent-d': accD,
       '--accent-soft': mixHex(c.accent, '#FFFFFF', 0.90),
       '--accent-ink': textHex(c.accent),
+      '--accent-on-white': onWhite,
       '--accent-on': onAcc,
       '--accent-ring': rgbaHex(c.accent, 0.5),
       '--accent-shadow': rgbaHex(accD, 0.30),
@@ -1045,6 +1115,7 @@ var CORE = (function () {
     todayStr: todayStr, normMonths: normMonths, installmentParts: installmentParts,
     txAmountInMonth: txAmountInMonth, installmentInfo: installmentInfo,
     subActiveIn: subActiveIn, subDayIn: subDayIn, subReserveNext: subReserveNext,
+    hasSalaryWord: hasSalaryWord, hasSalaryInMonth: hasSalaryInMonth, subReserveState: subReserveState,
     entriesForMonth: entriesForMonth, monthSummary: monthSummary, carryInFor: carryInFor,
     monthFull: monthFull, sumExpenseInRange: sumExpenseInRange, budgetStats: budgetStats,
     cardBillSummary: cardBillSummary,
@@ -1240,6 +1311,16 @@ var App = (function () {
     d.settings = d.settings || {};
     if (d.settings.carryOver === undefined) d.settings.carryOver = true;
     if (d.settings.subReserve === undefined) d.settings.subReserve = true;
+    /* 달별 수동 선택 — true/false 값만 남긴다 */
+    if (d.settings.subReserveByMonth && typeof d.settings.subReserveByMonth === 'object') {
+      var bym = {};
+      Object.keys(d.settings.subReserveByMonth).forEach(function (k) {
+        if (/^\d{4}-\d{2}$/.test(k) && typeof d.settings.subReserveByMonth[k] === 'boolean') bym[k] = d.settings.subReserveByMonth[k];
+      });
+      if (Object.keys(bym).length) d.settings.subReserveByMonth = bym; else delete d.settings.subReserveByMonth;
+    } else {
+      delete d.settings.subReserveByMonth;
+    }
     /* 색상 테마 — 저장된 값 중 쓸 수 있는 것만 남김 (백업 가져오기·옛 데이터 포함) */
     var colors = {}, hasColor = false;
     if (d.settings.colors && typeof d.settings.colors === 'object') {
@@ -1450,18 +1531,45 @@ var App = (function () {
   }
 
   /* ① 달력 ================================================= */
-  /* 잔액 카드 — 다음 달 정기구독(통장 출금분)을 미리 뺀 '사용 가능 잔액'을 기본으로 보여 준다.
-     설정에서 끄면 예전처럼 이번 달 통장 잔액을 그대로 보여 준다. */
-  function balTitle(s, ym) {
-    var spare = s.subReserveOn !== false;
-    var n = Number(String(ym).slice(5, 7));
-    return n + '월 ' + (spare ? '사용 가능 잔액' : '통장 잔액') +
-      (!spare && (db.settings || {}).carryOver ? ' (이월 포함)' : '');
+  /* 잔액 카드 — '사용 가능 잔액'. 월급이 들어온 달은 다음 달 정기구독(통장 출금분)을 미리 빼고,
+     월급 전에는 빼지 않는다. 카드 안 버튼으로 그 달만 직접 켜고 끌 수 있다. */
+  function balGlobalOn(s) {
+    if (s && s.subReserve && typeof s.subReserve.globalOn === 'boolean') return s.subReserve.globalOn;
+    return !s || s.subReserveOn !== false;
   }
-  function balShown(s) { return s.subReserveOn !== false ? s.usableBalance : s.balance; }
+  function balTitle(s, ym) {
+    var n = Number(String(ym).slice(5, 7));
+    if (!balGlobalOn(s)) {
+      return n + '월 통장 잔액' + ((db.settings || {}).carryOver ? ' (이월 포함)' : '');
+    }
+    return n + '월 사용 가능 잔액';
+  }
+  function balShown(s) {
+    if (!balGlobalOn(s)) return s.balance;
+    return s.subReserveOn !== false ? s.usableBalance : s.balance;
+  }
   function balNoteHtml(s) {
-    if (s.subReserveOn === false || !(s.nextSubReserve > 0)) return '';
-    return '<div class="bsub">다음 달 구독 -' + fmt(s.nextSubReserve) + '원 · 통장 ' + fmt(s.balance) + '원</div>';
+    if (balGlobalOn(s) && s.subReserveOn !== false) {
+      if (!(s.nextSubReserve > 0)) return '';
+      return '<div class="bsub">다음 달 구독 -' + fmt(s.nextSubReserve) + '원 · 통장 ' + fmt(s.balance) + '원</div>';
+    }
+    if (!balGlobalOn(s)) return '';   /* 전체 설정을 끈 경우엔 안내 없이 통장 잔액만 */
+    var auto = !s.subReserve || s.subReserve.auto !== false;
+    if (!auto) return '<div class="bsub">다음 달 구독 제외 · 직접 설정</div>';
+    return '<div class="bsub">월급 전 · 다음 달 구독 제외</div>';
+  }
+  /* 이번 달 다음 달 구독 차감을 켜고 끄는 작은 버튼 */
+  function subReserveBtn(s) {
+    if (!balGlobalOn(s)) return '';
+    var on = s.subReserveOn !== false;
+    return '<button type="button" class="btg' + (on ? ' on' : '') + '" onclick="App.toggleMonthSubReserve()"' +
+      ' aria-pressed="' + (on ? 'true' : 'false') + '" aria-label="' +
+      (on ? '이번 달은 다음 달 구독을 빼고 있어요. 누르면 빼지 않습니다' : '이번 달은 다음 달 구독을 빼지 않아요. 누르면 뺍니다') + '">' +
+      '<i></i><span>구독 차감</span></button>';
+  }
+  function balHead(s, ym, withBtn) {
+    return '<div class="bhead"><span class="t">' + balTitle(s, ym) + '</span>' +
+      (withBtn ? subReserveBtn(s) : '') + '</div>';
   }
   /* 신용카드 사용액 헤더 아래 한 줄 — 이번 달 카드대금으로 상쇄한 만큼을 빼고 더 낼 금액 */
   function cardBillLine(s) {
@@ -1491,7 +1599,7 @@ var App = (function () {
 
     /* 통장 잔액 카드 (현금 흐름 기준 · 다음 달 구독 미리 빼기) */
     html += '<div class="bal">' +
-      '<div class="t">' + balTitle(s, st.ym) + '</div>' +
+      balHead(s, st.ym, true) +
       '<div class="v">' + fmt(balShown(s)) + '<small>원</small></div>' +
       balNoteHtml(s) +
       '<div class="r">' +
@@ -1890,7 +1998,7 @@ var App = (function () {
     var s = CORE.monthFull(db, ym);
     return '<div class="tprev">' +
       '<div class="bal">' +
-      '  <div class="t">' + balTitle(s, ym) + '</div>' +
+      balHead(s, ym, false) +
       '  <div class="v">' + fmt(balShown(s)) + '<small>원</small></div>' +
       balNoteHtml(s) +
       '  <div class="r"><div><span>수입</span><b>' + fmt(s.income) + '</b></div>' +
@@ -2028,7 +2136,7 @@ var App = (function () {
     h += '<div class="slist">' +
       '<div class="srow"><div class="txt"><div class="t1">이월 잔액 포함</div></div>' +
       '<button class="switch ' + (db.settings.carryOver !== false ? 'on' : '') + '" onclick="App.toggleCarry()"><i></i></button></div>' +
-      '<div class="srow"><div class="txt"><div class="t1">다음 달 정기구독 미리 빼기</div><div class="t2">잔액 카드에 다음 달 구독료를 뺀 금액을 보여줘요</div></div>' +
+      '<div class="srow"><div class="txt"><div class="t1">다음 달 정기구독 미리 빼기</div><div class="t2">월급이 들어온 달만 자동으로 빼고, 잔액 카드의 버튼으로 달마다 직접 켜고 끌 수 있어요</div></div>' +
       '<button class="switch ' + (db.settings.subReserve !== false ? 'on' : '') + '" onclick="App.toggleSubReserve()"><i></i></button></div>' +
       '<div class="srow"><div class="txt"><div class="t1">시작 잔액</div><div class="t2">' + (db.settings.startMonth || '-') + ' 기준 잔액</div></div>' +
       '<input id="startBal" value="' + fmt(db.settings.startBalance || 0) + '" inputmode="numeric" style="width:116px;text-align:right;border:1px solid #EDEFF2;border-radius:9px;padding:6px 8px;font-size:16px;font-weight:800" onblur="App.saveStartBalance(this)">' +
@@ -2933,6 +3041,21 @@ var App = (function () {
       toast(db.settings.subReserve === false
         ? '다음 달 구독은 빼지 않은 잔액으로 보여줄게요'
         : '다음 달 구독을 미리 뺀 잔액으로 보여줄게요');
+    },
+    /* 잔액 카드 버튼 — 이번 달만 다음 달 구독 차감 켜기/끄기 */
+    toggleMonthSubReserve: function () {
+      var ym = st.ym || CORE.ymOf(today());
+      var cur = CORE.subReserveState(db, ym);
+      if (cur.globalOn === false) {
+        toast('설정에서 \'다음 달 정기구독 미리 빼기\'를 먼저 켜 주세요');
+        return;
+      }
+      var next = cur.on !== true;
+      db.settings = db.settings || {};
+      if (!db.settings.subReserveByMonth || typeof db.settings.subReserveByMonth !== 'object') db.settings.subReserveByMonth = {};
+      db.settings.subReserveByMonth[ym] = next;
+      save(); render();
+      toast(next ? '이달 잔액에서 다음 달 구독을 뺐어요' : '이달 잔액에 다음 달 구독을 포함했어요');
     },
     saveStartBalance: function (el) {
       db.settings.startBalance = num(el.value);
