@@ -216,6 +216,26 @@ button,input,select,textarea{font-family:inherit;font-size:16px;color:inherit}
 .tag{display:inline-block;font-size:9.5px;font-weight:800;padding:1px 5px;border-radius:5px;margin-left:4px;vertical-align:1px}
 .tag.inst{background:var(--card-soft);color:var(--card-ink)}
 .tag.fix{background:var(--accent-soft);color:var(--accent-ink)}
+.tag.set{background:#FFF1DA;color:#A96500}
+/* ---------- 할부: 월별 금액 직접 조정 · 중도완납 ---------- */
+.line .lbl2{font-size:12.5px;font-weight:800;color:#3A4048;letter-spacing:-.2px}
+.iplist{margin-top:8px;background:#F7F8FA;border-radius:12px;padding:2px 10px}
+.iprow{display:flex;align-items:center;gap:8px;padding:7px 0;border-bottom:1px solid #EDEFF2}
+.iprow:last-child{border-bottom:0}
+.iprow .ipn{flex:1;min-width:0;display:flex;align-items:baseline;gap:5px;font-size:12px;font-weight:800;color:#3A4048;white-space:nowrap}
+.iprow .ipn em{font-style:normal;font-size:10px;font-weight:700;color:var(--sub)}
+.iprow input{width:108px;flex:0 0 auto;border:1px solid #E4E7EC;border-radius:9px;background:#fff;padding:6px 8px;font-size:14px;font-weight:800;text-align:right;letter-spacing:-.4px;font-variant-numeric:tabular-nums}
+.iprow input:focus{outline:0;border-color:var(--accent-ring)}
+.ipsum{margin-top:7px;display:flex;justify-content:space-between;align-items:baseline;gap:8px;font-size:11px;font-weight:800;color:#5C646E}
+.ipsum b{font-size:12px;font-weight:800;letter-spacing:-.3px;font-variant-numeric:tabular-nums}
+.ipsum .d{font-size:10.5px;font-weight:700;color:var(--sub);text-align:right}
+.ipsum.bad .d{color:var(--ex)}
+.ipsum.ok .d{color:var(--accent-ink)}
+.setbox{margin-top:8px;background:#FFF8EC;border:1px solid #FBE6C2;border-radius:12px;padding:10px 12px}
+.setbox .st{font-size:12px;font-weight:800;color:#8A5A00;letter-spacing:-.2px;line-height:1.45}
+.setbox .st b{font-variant-numeric:tabular-nums}
+.btn.sm{padding:10px 0;font-size:13px;border-radius:12px}
+.btn.alt{background:var(--accent-soft);color:var(--accent-ink);box-shadow:inset 0 0 0 1px var(--accent-ring)}
 .empty{text-align:center;color:var(--sub);font-size:12.5px;font-weight:600;padding:34px 10px}
 
 /* ---------- 통계 ---------- */
@@ -560,7 +580,22 @@ var CORE = (function () {
     if (n > 36) n = 36;
     return Math.floor(n);
   }
+  /* 사용자가 회차별로 직접 넣은 금액 (tx.installment.parts) — 개수·값이 맞을 때만 쓴다 */
+  function customParts(tx) {
+    var n = normMonths(tx);
+    var raw = tx && tx.installment && tx.installment.parts;
+    if (!raw || !raw.length || raw.length !== n) return null;
+    var out = [];
+    for (var i = 0; i < n; i++) {
+      var v = Number(raw[i]);
+      if (!isFinite(v) || v < 0) return null;
+      out.push(Math.round(v));
+    }
+    return out;
+  }
   function installmentParts(tx) {
+    var custom = customParts(tx);
+    if (custom) return custom;
     var n = normMonths(tx);
     var amount = Math.max(0, Math.round(Number(tx.amount) || 0));
     var base = Math.floor(amount / n);
@@ -569,14 +604,53 @@ var CORE = (function () {
     for (var i = 0; i < n; i++) out.push(base + (i === 0 ? rem : 0));
     return out;
   }
+
+  /* ---- 중도완납: 남은 회차를 한 달에 몰아 낸 달 (tx.installment.settleYm) ----
+     결제월보다 앞선 달은 쓸 수 없고, 마지막 회차월을 넘는 달은 마지막 회차월로 맞춘다. */
+  function settleYmOf(tx) {
+    var n = normMonths(tx);
+    if (n <= 1 || !tx || !tx.installment) return null;
+    var v = tx.installment.settleYm;
+    if (!isYm(v)) return null;
+    var start = ymOf(tx.date), end = ymAdd(start, n - 1);
+    if (cmpYm(v, start) < 0) return null;
+    if (cmpYm(v, end) > 0) return end;
+    return v;
+  }
+  /* 완납할 달에 몰아 낼 금액(남은 회차 합계) — 1회차부터의 순번 범위도 함께 */
+  function settlePlan(tx, ym) {
+    var n = normMonths(tx);
+    var start = ymOf(tx.date);
+    var partsArr = installmentParts(tx);
+    var from = monthDiff(start, ym);                       /* 완납 달의 회차 인덱스 */
+    if (from < 0) from = 0;
+    if (from > n) from = n;
+    var amount = 0;
+    for (var i = from; i < n; i++) amount += partsArr[i] || 0;
+    return { from: from + 1, to: n, count: n - from, amount: amount, valid: from < n };
+  }
+
   // 특정 월(ym)에 이 거래가 반영되는 금액 (할부 회차 반영)
   function txAmountInMonth(tx, ym) {
     var n = normMonths(tx);
-    var diff = monthDiff(ymOf(tx.date), ym);
+    var start = ymOf(tx.date);
+    var diff = monthDiff(start, ym);
     if (diff < 0) return 0;
     if (n === 1) return diff === 0 ? Math.round(Number(tx.amount) || 0) : 0;
+    var partsArr = installmentParts(tx);
+    var sy = settleYmOf(tx);
+    if (sy) {
+      var sdiff = monthDiff(start, sy);
+      if (diff < sdiff) return partsArr[diff] || 0;        /* 지나간 달은 그대로 */
+      if (diff === sdiff) {                                /* 완납한 달 = 남은 회차 합계 */
+        var lump = 0;
+        for (var i = sdiff; i < n; i++) lump += partsArr[i] || 0;
+        return lump;
+      }
+      return 0;                                            /* 완납 뒤 달은 0원 */
+    }
     if (diff >= n) return 0;
-    return installmentParts(tx)[diff];
+    return partsArr[diff] || 0;
   }
 
   /* ---- 할부 한 건의 진행 상황 (할부 관리 목록용) ---- */
@@ -585,14 +659,33 @@ var CORE = (function () {
     var start = ymOf(tx.date);
     var total = Math.max(0, Math.round(Number(tx.amount) || 0));
     var parts = installmentParts(tx);
+    var sy = settleYmOf(tx);
+    var sdiff = sy ? monthDiff(start, sy) : -1;
     var cur = monthDiff(start, ym) + 1;   /* 1회차 = 결제월 */
     var paid = 0, remain = 0;
-    for (var i = 0; i < n; i++) { if (i < cur - 1) paid += parts[i]; else remain += parts[i]; }
+    for (var i = 0; i < n; i++) {
+      var isPaid = sy ? i < sdiff : i < cur - 1;
+      if (isPaid) paid += parts[i]; else remain += parts[i];
+    }
+    var done = sy ? cmpYm(ym, sy) >= 0 : cur > n;
+    var all = 0;
+    for (var j = 0; j < n; j++) all += parts[j];
+    if (done) { paid = all; remain = 0; }          /* 완납한 달·그 뒤 달은 전부 낸 것으로 */
+    else if (cur < 1) { paid = 0; remain = all; }  /* 결제월 전에는 아직 아무것도 안 냄 */
+    var same = true;   /* 1회차만 잔여분이 붙는 자동 분배는 같은 금액으로 본다 */
+    for (var k = 2; k < n; k++) if (parts[k] !== parts[1]) same = false;
+    if (n > 1 && parts[0] !== parts[1]) {
+      var gap = parts[0] - parts[1];
+      if (!(gap > 0 && gap < n)) same = false;   /* 1회차가 더 큰 건 원 단위 잔여분까지만 */
+    }
     return {
       months: n, start: start, end: ymAdd(start, n - 1),
-      total: total, parts: parts, monthly: n > 1 ? parts[1] : parts[0],
+      total: total, parts: parts, monthly: n > 1 ? (parts[1] === undefined ? parts[0] : parts[1]) : parts[0], even: same,
       cur: cur, seq: Math.min(Math.max(cur, 0), n), paid: paid, remain: remain,
-      done: cur > n, before: cur < 1
+      done: done, before: cur < 1,
+      settled: !!sy, settleYm: sy,
+      settleSeqFrom: sy ? sdiff + 1 : 0, settleSeqTo: sy ? n : 0,
+      settleAmount: sy ? settlePlan(tx, sy).amount : 0
     };
   }
 
@@ -699,12 +792,17 @@ var CORE = (function () {
         var dayWant = dayList && dayList[seqIdx] ? Number(dayList[seqIdx]) : parts(tx.date).d;
         d = clampDay(y, m, dayWant);
       }
+      /* 중도완납한 달은 남은 회차를 한 줄로 묶어서 보여 준다 */
+      var sy = settleYmOf(tx);
+      var settleHere = !!sy && cmpYm(ym, sy) === 0;
+      var seqFrom = n > 1 ? monthDiff(ymOf(tx.date), ym) + 1 : 0;
+      if (settleHere) seqFrom = monthDiff(ymOf(tx.date), sy) + 1;
       out.push({
         date: ymd(y, m, d), type: tx.type || 'expense', amount: amount,
         catId: tx.catId || null, method: tx.method || 'account', cardId: tx.cardId || null, cardBill: tx.cardBill === true,
         memo: tx.memo || '', kind: n > 1 ? 'installment' : 'tx',
-        txId: tx.id, seq: n > 1 ? monthDiff(ymOf(tx.date), ym) + 1 : 0, months: n,
-        totalAmount: Math.round(Number(tx.amount) || 0)
+        txId: tx.id, seq: seqFrom, seqTo: settleHere ? n : seqFrom, months: n,
+        settled: settleHere, totalAmount: Math.round(Number(tx.amount) || 0)
       });
     });
 
@@ -1113,6 +1211,7 @@ var CORE = (function () {
     pad2: pad2, ymd: ymd, ymOf: ymOf, ymParts: ymParts, daysInMonth: daysInMonth,
     clampDay: clampDay, ymAdd: ymAdd, monthDiff: monthDiff, cmpYm: cmpYm, dayDiff: dayDiff,
     todayStr: todayStr, normMonths: normMonths, installmentParts: installmentParts,
+    customParts: customParts, settleYmOf: settleYmOf, settlePlan: settlePlan,
     txAmountInMonth: txAmountInMonth, installmentInfo: installmentInfo,
     subActiveIn: subActiveIn, subDayIn: subDayIn, subReserveNext: subReserveNext,
     hasSalaryWord: hasSalaryWord, hasSalaryInMonth: hasSalaryInMonth, subReserveState: subReserveState,
@@ -1473,6 +1572,12 @@ var App = (function () {
   function monthTitle(ym) { var p = CORE.ymParts(ym); return p.y + '년 ' + p.m + '월'; }
   function amtClass(e) { return e.type === 'income' ? 'inc' : (e.method === 'credit' ? 'vio' : 'ex'); }
   function isInst(tx) { return CORE.normMonths(tx) > 1; }
+  /* 내역 목록의 할부 태그 — 중도완납한 달은 '3~6회차 완납'처럼 묶어서 */
+  function instTag(e) {
+    if (e.kind !== 'installment') return '';
+    if (e.settled) return '<span class="tag set">' + (e.seq >= e.seqTo ? e.seq + '회차 완납' : e.seq + '~' + e.seqTo + '회차 완납') + '</span>';
+    return '<span class="tag inst">' + e.seq + '/' + e.months + '회차</span>';
+  }
   function installments() {
     return (db.transactions || []).filter(isInst).slice()
       .sort(function (a, b) { return a.date < b.date ? -1 : a.date > b.date ? 1 : 0; });
@@ -1756,7 +1861,7 @@ var App = (function () {
       items.forEach(function (e) {
         var nm = e.kind === 'fixed' ? (e.name || '정기') : catName(e.type, e.catId);
         var tag = '';
-        if (e.kind === 'installment') tag = '<span class="tag inst">' + e.seq + '/' + e.months + '회차</span>';
+        if (e.kind === 'installment') tag = instTag(e);
         if (e.kind === 'fixed') tag = '<span class="tag fix">정기</span>';
         h += '<button class="item" onclick="App.openEntry(\'' + e.kind + '\',\'' + (e.txId || e.subId || '') + '\')">' +
           '<span class="ic">' + entryIcon(e) + '</span>' +
@@ -1865,7 +1970,7 @@ var App = (function () {
           var nm2 = isFix ? (e.name || '정기') : (e.memo || catName(e.type, e.catId));
           var tag = '';
           if (isFix) tag = '<span class="tag fix">정기</span>';
-          else if (e.kind === 'installment') tag = '<span class="tag inst">' + e.seq + '/' + e.months + '회차</span>';
+          else if (e.kind === 'installment') tag = instTag(e);
           var meta = shortDate(e.date) + ' · ' + methodLabel(e);
           if (!isFix && e.memo && nm2 !== e.memo) meta += ' · ' + e.memo;
           h += '<button class="item" onclick="App.openEntry(\'' + e.kind + '\',\'' + (e.txId || e.subId || '') + '\')">' +
@@ -2102,12 +2207,15 @@ var App = (function () {
     /* 할부 */
     var insts = installments();
     var curYm = CORE.ymOf(today());
-    var liveN = 0, liveMonth = 0, liveRemain = 0;
+    var liveN = 0, liveMonth = 0, liveRemain = 0, liveEven = true;
     insts.forEach(function (t) {
       var f = CORE.installmentInfo(t, curYm);
-      if (!f.done) { liveN++; liveMonth += f.monthly; liveRemain += f.remain; }
+      if (!f.done) { liveN++; liveMonth += f.monthly; liveRemain += f.remain; if (!f.even) liveEven = false; }
     });
-    h += '<div class="sect-h"><b>할부 관리</b><span class="l">' + (liveN ? '진행 중 ' + liveN + '건 · 월 ' + fmt(liveMonth) + '원' : '전체 ' + insts.length + '건') + '</span></div>';
+    var liveTxt = liveN
+      ? '진행 중 ' + liveN + '건 · ' + (liveEven ? '월 ' + fmt(liveMonth) + '원' : '남은 금액 ' + fmt(liveRemain) + '원')
+      : '전체 ' + insts.length + '건';
+    h += '<div class="sect-h"><b>할부 관리</b><span class="l">' + liveTxt + '</span></div>';
     h += '<div class="slist">';
     if (!insts.length) {
       h += '<div class="srow"><div class="txt"><div class="t2">등록된 할부가 없어요</div></div></div>';
@@ -2116,15 +2224,23 @@ var App = (function () {
       var f = CORE.installmentInfo(t, curYm);
       var cardNm = t.method === 'credit' ? ((cardById(t.cardId) || {}).name || '카드') : methodName(t.method);
       var nm = (t.memo || '').trim() || catName(t.type, t.catId) + ' 할부';
-      var pct = Math.round(f.seq / f.months * 100);
+      var pct = f.done ? 100 : Math.round(f.seq / f.months * 100);
+      var seqTxt = f.done ? (f.settled ? '중도완납' : '완납') : f.seq + '/' + f.months + '회차';
+      var range = seqRangeText(f.settleSeqFrom, f.settleSeqTo);
+      var settleMo = f.settleYm ? ymKorean(f.settleYm) : '';
+      var mountTxt = f.even ? '월 ' + fmt(f.monthly) + '원' : '회차별 금액 상이';
+      var remainTxt;
+      if (f.done) remainTxt = f.settled ? settleMo + '에 ' + range + ' 완납' : '모든 회차 반영됨';
+      else if (f.settled) remainTxt = settleMo + '에 ' + range + ' 완납 예정 · 남은 <b>' + won(f.remain) + '</b>';
+      else remainTxt = '남은 금액 <b>' + won(f.remain) + '</b>';
       h += '<button class="irow ' + (f.done ? 'done' : '') + '" onclick="App.openEntry(\'installment\',\'' + t.id + '\')">' +
         '<span class="iic">' + catEmoji(t.type, t.catId) + '</span>' +
         '<span class="imain">' +
         '<span class="itop"><span class="inm">' + esc(nm) + '</span>' +
-        '<span class="iseq">' + (f.done ? '완납' : f.seq + '/' + f.months + '회차') + '</span>' +
+        '<span class="iseq">' + seqTxt + '</span>' +
         '<span class="itot">' + won(f.total) + '</span></span>' +
-        '<span class="isub">' + esc(cardNm) + ' · 월 ' + fmt(f.monthly) + '원 · ' + f.start + '~' + f.end + '</span>' +
-        '<span class="isub">' + (f.done ? '모든 회차 반영됨' : '남은 금액 <b>' + won(f.remain) + '</b>') + '</span>' +
+        '<span class="isub">' + esc(cardNm) + ' · ' + mountTxt + ' · ' + f.start + '~' + f.end + '</span>' +
+        '<span class="isub">' + remainTxt + '</span>' +
         '<span class="iprog"><i style="width:' + pct + '%"></i></span>' +
         '</span></button>';
     });
@@ -2294,14 +2410,22 @@ var App = (function () {
     };
     if (prefill && prefill.tx) {
       var tx = prefill.tx;
+      var savedParts = (tx.installment && tx.installment.parts) || null;
       st.input = {
         type: tx.type, amount: String(tx.amount), date: tx.date, catId: tx.catId,
         method: tx.method, cardId: tx.cardId, memo: tx.memo || '',
         months: tx.installment && tx.installment.months ? tx.installment.months : 1,
         instDays: (tx.installment && tx.installment.days) || null,
         origMonths: tx.installment && tx.installment.months ? tx.installment.months : 1,
+        partsOn: !!(savedParts && savedParts.length),
+        parts: savedParts ? savedParts.slice() : null,
+        settleYm: (tx.installment && tx.installment.settleYm) || null,
+        settlePick: null,
         editId: tx.id
       };
+    } else if (st.input.months > 1) {
+      st.input.parts = null;
+      st.input.partsOn = false;
     }
     if (!st.input.catId) {
       var list = db.categories[st.input.type] || [];
@@ -2361,11 +2485,34 @@ var App = (function () {
       }
       h += '</select></div>';
       if (f.months > 1) {
-        var partsArr = CORE.installmentParts({ amount: num(f.amount), installment: { months: f.months } });
-        h += '<div class="hint">매월 ' + won(partsArr[1] || partsArr[0]) + '씩 ' + f.months + '개월 · 1회차는 잔여분 포함 ' + won(partsArr[0]) + '<br>' +
-          '결제월(' + f.date.slice(0, 7) + ')부터 ' + f.months + '개월간 매월 지출로 잡혀요</div>';
+        var autoParts = CORE.installmentParts({ amount: num(f.amount), installment: { months: f.months } });
+        if (!f.partsOn) {
+          h += '<div class="hint">매월 ' + won(autoParts[1] || autoParts[0]) + '씩 ' + f.months + '개월 · 1회차는 잔여분 포함 ' + won(autoParts[0]) + '<br>' +
+            '결제월(' + f.date.slice(0, 7) + ')부터 ' + f.months + '개월간 매월 지출로 잡혀요</div>';
+        }
+        /* 월별 금액 직접 조정 토글 */
+        h += '<div class="line" style="margin-top:8px;padding:9px 12px">' +
+          '<span class="lbl2">월별 금액 직접 조정</span>' +
+          '<button class="switch ' + (f.partsOn ? 'on' : '') + '" onclick="App.togglePartsEdit()" aria-pressed="' + (f.partsOn ? 'true' : 'false') + '" aria-label="월별 금액 직접 조정"><i></i></button></div>';
+        if (f.partsOn) {
+          var pv = (f.parts && f.parts.length === f.months) ? f.parts : autoParts;
+          var psum = 0;
+          h += '<div class="iplist">';
+          for (var pi = 0; pi < f.months; pi++) {
+            var pvi = Math.max(0, Math.round(Number(pv[pi]) || 0));
+            psum += pvi;
+            h += '<div class="iprow"><span class="ipn">' + (pi + 1) + '회차 <em>' + CORE.ymAdd(f.date.slice(0, 7), pi) + '</em></span>' +
+              '<input id="f-part-' + pi + '" inputmode="numeric" value="' + fmt(pvi) + '" oninput="App.onPartInput(' + pi + ', this)"></div>';
+          }
+          h += '</div>';
+          h += '<div class="ipsum' + (psum === num(f.amount) ? ' ok' : ' bad') + '" id="f-parts-sum">' + partsSumHtml(psum, num(f.amount)) + '</div>';
+          h += '<div class="hint">저장할 때 회차 합계를 총액에 맞춰요 (차액은 마지막 회차에서 조정돼요)</div>';
+        }
       }
       h += '</div>';
+
+      /* 중도완납 — 이미 등록된 할부를 고칠 때만 */
+      if (f.editId) h += settleFieldHtml(f);
     }
 
     h += '<div class="field"><div class="lb">메모</div><div class="line">' +
@@ -2382,6 +2529,167 @@ var App = (function () {
     h += '</div></div>';
     showModal(h, false);
     calcMount();
+    partsSync();
+  }
+
+  /* ---------------- 할부: 월별 금액 직접 조정 ---------------- */
+  function partsSumHtml(sum, total) {
+    var diff = total - sum;
+    var txt = diff === 0 ? '총액과 같아요'
+      : diff > 0 ? '총액보다 ' + won(diff) + ' 적어요'
+        : '총액보다 ' + won(-diff) + ' 많아요';
+    return '<span>회차 합계 <b>' + won(sum) + '</b></span><span class="d">' + txt + '</span>';
+  }
+  function readParts(n) {
+    var out = [];
+    for (var i = 0; i < n; i++) {
+      var el = document.getElementById('f-part-' + i);
+      if (!el) return null;
+      out.push(num(el.value));
+    }
+    return out;
+  }
+  /* 회차 금액 입력 → 회차 합계·차액을 그 자리에서 다시 계산 (시트를 다시 그리지 않아 커서가 안 튐) */
+  function partsSync() {
+    var f = st.input;
+    if (!f || !f.partsOn) return;
+    var arr = readParts(f.months);
+    if (!arr) return;
+    var sum = 0;
+    arr.forEach(function (v) { sum += Math.max(0, Math.round(Number(v) || 0)); });
+    var total = num((document.getElementById('f-amount') || {}).value);
+    var box = document.getElementById('f-parts-sum');
+    if (box) {
+      box.innerHTML = partsSumHtml(sum, total);
+      box.className = 'ipsum' + (sum === total ? ' ok' : ' bad');
+    }
+  }
+  /* 회차 합계가 총액과 다르면 마지막 회차부터 차액을 흡수해 정확히 총액에 맞춘다 */
+  function fitParts(arr, total) {
+    var n = (arr || []).length;
+    if (!n) return null;
+    var out = arr.map(function (v) { return Math.max(0, Math.round(Number(v) || 0)); });
+    var sum = 0;
+    out.forEach(function (v) { sum += v; });
+    var diff = Math.round(total) - sum;
+    for (var i = n - 1; i >= 0 && diff !== 0; i--) {
+      var v = out[i] + diff;
+      if (v < 0) { diff = v; out[i] = 0; }
+      else { out[i] = v; diff = 0; }
+    }
+    return out;
+  }
+
+  /* ---------------- 할부: 중도완납 섹션 ---------------- */
+  function ymKorean(ym) {
+    var p = String(ym).split('-');
+    return Number(p[0]) + '년 ' + Number(p[1]) + '월';
+  }
+  function seqRangeText(a, b) { return a >= b ? a + '회차' : a + '~' + b + '회차'; }
+  /* 지금 폼에 입력된 값으로 만든 할부 계산용 거래 객체 */
+  function formInstTx(f) {
+    var parts = null;
+    if (f.partsOn && f.parts && f.parts.length === f.months) parts = f.parts.slice();
+    return {
+      date: f.date, type: f.type, amount: num(f.amount),
+      installment: { months: f.months, parts: parts, settleYm: f.settleYm || null }
+    };
+  }
+  function settlePrevHtml(tx, ym) {
+    var p = CORE.settlePlan(tx, ym);
+    if (!p.valid || p.amount <= 0) return '이 달에는 남은 회차가 없어요';
+    return '남은 ' + seqRangeText(p.from, p.to) + ' <b>' + won(p.amount) + '</b>이 이 달에 한 번에 잡히고, 그 뒤 달은 0원이 돼요';
+  }
+  function settleFieldHtml(f) {
+    if (!(f.months > 1)) return '';
+    var start = String(f.date || '').slice(0, 7);
+    if (!/^\d{4}-\d{2}$/.test(start)) return '';
+    var end = CORE.ymAdd(start, f.months - 1);
+    var tx = formInstTx(f);
+    var sy = CORE.settleYmOf(tx);
+    var h = '<div class="field"><div class="lb">중도완납</div>';
+    if (sy) {
+      var p = CORE.settlePlan(tx, sy);
+      h += '<div class="setbox"><div class="st">' + ymKorean(sy) + '에 남은 ' + seqRangeText(p.from, p.to) + ' <b>' + won(p.amount) + '</b> 완납</div>' +
+        '<div class="hint" style="margin-top:5px">그 달에 한 번에 잡히고 그 뒤 달은 0원이 돼요. 이미 지나간 달 금액은 그대로예요.</div>' +
+        '<button class="btn sec sm" onclick="App.cancelSettle()">완납 취소</button></div>';
+      h += '</div>';
+      return h;
+    }
+    var pick = f.settlePick;
+    /* 완납은 이번 달부터 고를 수 있다 — 지나간 달 기록을 나중에 바꾸지 않도록 */
+    var thisYm = CORE.ymOf(today());
+    var floor = CORE.cmpYm(thisYm, start) < 0 ? start : thisYm;
+    if (CORE.cmpYm(floor, end) > 0) {
+      h += '<div class="hint">모든 회차가 이미 끝난 할부예요</div></div>';
+      return h;
+    }
+    if (!pick || CORE.cmpYm(pick, floor) < 0 || CORE.cmpYm(pick, end) > 0) {
+      pick = CORE.cmpYm(st.ym, floor) < 0 ? floor : (CORE.cmpYm(st.ym, end) > 0 ? end : st.ym);
+    }
+    var opts = '';
+    for (var i = 0; i < f.months; i++) {
+      var m = CORE.ymAdd(start, i);
+      if (CORE.cmpYm(m, floor) < 0) continue;
+      var pl = CORE.settlePlan(tx, m);
+      if (!pl.valid || pl.amount <= 0) continue;
+      opts += '<option value="' + m + '"' + (m === pick ? ' selected' : '') + '>' + ymKorean(m) + ' · ' + seqRangeText(pl.from, pl.to) + '</option>';
+    }
+    if (!opts) {
+      h += '<div class="hint">모든 회차가 이미 끝난 할부예요</div></div>';
+      return h;
+    }
+    f.settlePick = pick;
+    h += '<div class="line" style="padding:8px 12px"><select id="f-settle" onchange="App.settlePreview()">' + opts + '</select></div>';
+    h += '<div class="hint" id="f-settle-prev">' + settlePrevHtml(tx, pick) + '</div>';
+    h += '<button class="btn alt sm" style="margin-top:9px" onclick="App.applySettle()">남은 회차 한 번에 완납</button>';
+    h += '</div>';
+    return h;
+  }
+
+  /* ---------------- 저장 ---------------- */
+  /* 폼 값을 거래 객체로 만든다 — 값이 잘못됐으면 토스트로 알리고 null */
+  function buildTx() {
+    syncInput();
+    var f = st.input;
+    if (calcInvalid()) { toast('계산식을 확인해 주세요'); return null; }
+    var amount = num(f.amount);
+    if (!amount) { toast('금액을 입력해 주세요'); return null; }
+    if (amount < 0) { toast('금액은 0원보다 커야 해요'); return null; }
+    if (!f.catId) { toast('항목을 선택해 주세요'); return null; }
+    if (f.type === 'expense' && f.method === 'credit' && !f.cardId) { toast('카드를 선택해 주세요'); return null; }
+    var tx = {
+      id: f.editId || nid('t'), date: f.date, type: f.type, amount: amount, catId: f.catId,
+      method: f.type === 'income' ? 'account' : f.method,
+      cardId: f.type === 'expense' && f.method === 'credit' ? f.cardId : null,
+      memo: f.memo || ''
+    };
+    if (f.type === 'expense' && f.months > 1) {
+      tx.installment = { months: f.months };
+      /* 회차별 실제 결제일은 개월 수를 그대로 둔 경우에만 유지 */
+      if (f.instDays && f.origMonths === f.months) tx.installment.days = f.instDays;
+      /* 직접 넣은 회차 금액은 합계를 총액에 맞춰 저장 (차액은 마지막 회차에서 조정) */
+      if (f.partsOn) {
+        var arr = (f.parts && f.parts.length === f.months) ? f.parts : readParts(f.months);
+        var fit = fitParts(arr, amount);
+        if (fit) tx.installment.parts = fit;
+      }
+      if (f.settleYm) tx.installment.settleYm = f.settleYm;
+      /* 결제월보다 앞선 달 등 쓸 수 없는 완납월은 버린다 */
+      var sy = CORE.settleYmOf(tx);
+      if (sy) tx.installment.settleYm = sy; else delete tx.installment.settleYm;
+    }
+    return tx;
+  }
+  function commitTx(tx) {
+    var idx = -1;
+    db.transactions.forEach(function (x, i) { if (x.id === tx.id) idx = i; });
+    if (idx >= 0) db.transactions[idx] = tx; else db.transactions.push(tx);
+    save();
+    st.ym = CORE.ymOf(tx.date);
+    st.selDay = tx.date;
+    closeModal();
+    render();
   }
 
   /* ---------------- 항목 편집 시트 (이름 + 아이콘) ---------------- */
@@ -2576,8 +2884,18 @@ var App = (function () {
       renderInput();
     },
     setInputCard: function (id) { syncInput(); st.input.cardId = id; renderInput(); },
-    setInputMonths: function (v) { syncInput(); st.input.months = Number(v) || 1; renderInput(); },
-    setInputDate: function (v) { st.input.date = v; syncInput(); renderInput(); },
+    setInputMonths: function (v) {
+      syncInput();
+      var prev = st.input.months;
+      st.input.months = Number(v) || 1;
+      if (prev !== st.input.months) {
+        st.input.parts = null;                       /* 개월 수가 바뀌면 금액도 새로 */
+        st.input.settlePick = null;
+        if (st.input.months <= 1) { st.input.partsOn = false; st.input.settleYm = null; }
+      }
+      renderInput();
+    },
+    setInputDate: function (v) { st.input.date = v; st.input.settlePick = null; syncInput(); renderInput(); },
     onAmount: function (el) {
       /* 쉼표만 바꾸고 커서 위치는 그대로 (입력 중 화면·커서 튀는 현상 방지) */
       var raw = el.value.replace(/[^\d]/g, '');
@@ -2595,36 +2913,84 @@ var App = (function () {
         }
         try { el.setSelectionRange(i, i); } catch (e) { }
       }
+      partsSync();
     },
-    saveTx: function () {
+    /* 월별 금액 직접 조정 토글 */
+    togglePartsEdit: function () {
       syncInput();
       var f = st.input;
-      if (calcInvalid()) { toast('계산식을 확인해 주세요'); return; }
-      var amount = num(f.amount);
-      if (!amount) { toast('금액을 입력해 주세요'); return; }
-      if (amount < 0) { toast('금액은 0원보다 커야 해요'); return; }
-      if (!f.catId) { toast('항목을 선택해 주세요'); return; }
-      if (f.type === 'expense' && f.method === 'credit' && !f.cardId) { toast('카드를 선택해 주세요'); return; }
-      var tx = {
-        id: f.editId || nid('t'), date: f.date, type: f.type, amount: amount, catId: f.catId,
-        method: f.type === 'income' ? 'account' : f.method,
-        cardId: f.type === 'expense' && f.method === 'credit' ? f.cardId : null,
-        memo: f.memo || ''
-      };
-      if (f.type === 'expense' && f.months > 1) {
-        tx.installment = { months: f.months };
-        /* 회차별 실제 결제일은 개월 수를 그대로 둔 경우에만 유지 */
-        if (f.instDays && f.origMonths === f.months) tx.installment.days = f.instDays;
+      f.partsOn = !f.partsOn;
+      f.parts = f.partsOn
+        ? CORE.installmentParts({ amount: num(f.amount), installment: { months: f.months } })
+        : null;
+      renderInput();
+    },
+    onPartInput: function (i, el) {
+      /* 회차 금액도 쉼표만 바꾸고 커서 위치는 그대로 */
+      var raw = el.value.replace(/[^\d]/g, '');
+      var next = raw ? Number(raw).toLocaleString('ko-KR') : '';
+      if (next !== el.value) {
+        var pos = el.selectionStart;
+        var digitsBefore = pos == null ? null : el.value.slice(0, pos).replace(/[^\d]/g, '').length;
+        el.value = next;
+        if (digitsBefore !== null) {
+          var k = 0, c = 0;
+          while (k < next.length && c < digitsBefore) {
+            if (next.charAt(k) >= '0' && next.charAt(k) <= '9') c++;
+            k++;
+          }
+          try { el.setSelectionRange(k, k); } catch (e) { }
+        }
       }
+      partsSync();
+    },
+    /* 중도완납: 고른 달의 남은 회차 금액 미리보기 */
+    settlePreview: function () {
+      syncInput();
+      var f = st.input;
+      var sel = document.getElementById('f-settle');
+      if (sel && sel.value) f.settlePick = sel.value;
+      var box = document.getElementById('f-settle-prev');
+      if (box) box.innerHTML = settlePrevHtml(formInstTx(f), f.settlePick);
+    },
+    applySettle: function () {
+      var f = st.input;
+      var sel = document.getElementById('f-settle');
+      if (sel && sel.value) f.settlePick = sel.value;
+      var tx = buildTx();
+      if (!tx) return;
+      tx.installment.settleYm = f.settlePick;
+      var p = CORE.settlePlan(tx, f.settlePick);
+      commitTx(tx);
+      toast(ymKorean(f.settlePick) + '에 남은 ' + seqRangeText(p.from, p.to) + '를 완납했어요');
+    },
+    cancelSettle: function () {
+      var tx = buildTx();
+      if (!tx) return;
+      if (tx.installment) delete tx.installment.settleYm;
+      st.input.settleYm = null;
+      st.input.settlePick = null;
+      commitTx(tx);
+      toast('완납을 취소했어요');
+    },
+    saveTx: function () {
+      var f = st.input;
+      var adjusted = false;
+      if (f && f.partsOn) {
+        var arr = readParts(f.months);
+        if (arr) {
+          var sum = 0;
+          arr.forEach(function (v) { sum += Math.max(0, Math.round(Number(v) || 0)); });
+          adjusted = sum !== num(f.amount);
+        }
+      }
+      var tx = buildTx();
+      if (!tx) return;
       var idx = -1;
       db.transactions.forEach(function (x, i) { if (x.id === tx.id) idx = i; });
-      if (idx >= 0) db.transactions[idx] = tx; else db.transactions.push(tx);
-      save();
-      st.ym = CORE.ymOf(tx.date);
-      st.selDay = tx.date;
-      closeModal();
-      render();
-      toast(idx >= 0 ? '수정했어요' : '저장했어요');
+      commitTx(tx);
+      if (adjusted) toast('회차 합계를 총액 ' + won(tx.amount) + '에 맞춰 저장했어요');
+      else toast(idx >= 0 ? '수정했어요' : '저장했어요');
     },
     openEntry: function (kind, id) {
       if (kind === 'fixed') { api.openSubForm(id); return; }
@@ -3137,6 +3503,13 @@ var App = (function () {
     if (mm) st.input.memo = mm.value;
     var ins = document.getElementById('f-inst');
     if (ins) st.input.months = Number(ins.value) || 1;
+    /* 직접 넣은 회차 금액은 시트를 다시 그리기 전에 읽어 둔다 */
+    if (st.input.partsOn) {
+      var arr = readParts(st.input.months);
+      if (arr) st.input.parts = arr;
+    }
+    var sel = document.getElementById('f-settle');
+    if (sel && sel.value) st.input.settlePick = sel.value;
   }
 
   /* ---------------- 시작 ---------------- */
